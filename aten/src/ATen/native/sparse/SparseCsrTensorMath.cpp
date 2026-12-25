@@ -881,12 +881,21 @@ static void add_out_dense_sparse_compressed_cpu(
   Tensor resultBuffer = out;
 
   if (out.scalar_type() != commonDtype) {
-    resultBuffer = dense.to(commonDtype);
+    // Force a contiguous copy: to() may return dense itself, and the loop below
+    // accumulates into resultBuffer in place.
+    resultBuffer = dense.to(
+        commonDtype,
+        /*non_blocking=*/false,
+        /*copy=*/true,
+        at::MemoryFormat::Contiguous);
   } else if (!is_same_tensor(out, dense)) {
     resultBuffer.copy_(dense);
   }
 
   if (src._nnz() == 0) {
+    if (out.scalar_type() != commonDtype) {
+      out.copy_(resultBuffer);
+    }
     return;
   }
 
@@ -971,7 +980,7 @@ static void add_out_dense_sparse_compressed_cpu(
             });
       });
   if (out.scalar_type() != commonDtype) {
-    out.copy_(resultBuffer);
+    out.copy_(resultBuffer.view(out.sizes()));
   }
 }
 

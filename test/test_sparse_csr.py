@@ -2565,6 +2565,28 @@ class TestSparseCSRDevice(TestCase):
             _test_spadd_shape(m * n // 2, (*b, m, n))
             _test_spadd_shape(m * n, (*b, m, n))
 
+    @sparse_compressed_nonblock_layouts()
+    @dtypes(torch.int32)
+    def test_add_out_dtype(self, device, layout, dtype):
+        # out has a different dtype than the inputs, so the result is computed
+        # in a temporary buffer. That buffer must not alias the dense input.
+        m, n = 4, 3
+        for batch_shape, nnz in itertools.product([(), (2,), (2, 3)], [0, 5]):
+            shape = (*batch_shape, m, n)
+            sparse = self.genSparseCompressedTensor(shape, nnz, dtype=dtype, device=device,
+                                                    index_dtype=torch.int32, layout=layout, blocksize=())
+            dense = make_tensor(shape, dtype=dtype, device=device, low=-9, high=9)
+            noncontiguous = make_tensor((*batch_shape, n, m), dtype=dtype, device=device, low=-9, high=9).mT
+            for y in (dense, noncontiguous):
+                y_before = y.clone()
+                expected = (y + sparse.to_dense()).to(torch.int64)
+
+                out = torch.empty(shape, dtype=torch.int64, device=device)
+                torch.add(y, sparse, out=out)
+
+                self.assertEqual(out, expected)
+                self.assertEqual(y, y_before)
+
     @dtypes(torch.float, torch.double)
     def test_mul(self, device, dtype):
         # TODO: This whole test should be migrated to OpInfos
