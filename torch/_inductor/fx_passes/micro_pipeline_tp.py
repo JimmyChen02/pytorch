@@ -8,6 +8,7 @@ from typing import Any, cast
 
 import torch
 from torch._inductor.utils import get_collective_config, infer_scale_swizzle
+from torch.fx.experimental.symbolic_shapes import guard_or_false
 from torch.nn.functional import ScalingType, SwizzleType
 from torch.utils._ordered_set import OrderedSet
 
@@ -121,6 +122,60 @@ class _AllGatherMatch:
         for node in reversed(nodes):
             if len(node.users) == 0:
                 node.graph.erase_node(node)
+
+
+def _gathers_shards_in_rank_order(all_gather: _AllGatherMatch) -> bool:
+    """
+    When gather_dim > 0, the all-gather output is cut into pieces along dim 0
+    that are then concatenated along gather_dim. The fused op always places rank
+    i's shard at position i, so check that piece i is exactly rank i's shard.
+    """
+    cat_node = all_gather.res_node
+    while cat_node.target is not aten.cat.default:
+        if cat_node.target not in (aten.view.dtype, aten.slice.Tensor):
+            # gather_dim == 0, nothing was rearranged
+            return True
+        cat_node = cast(torch.fx.Node, cat_node.args[0])
+
+    from torch.distributed.distributed_c10d import _get_group_size_by_name
+
+    pieces = cast(list[torch.fx.Node], cat_node.args[0])
+    shard_val = all_gather.shard_node.meta.get("val")
+    if shard_val is None or len(pieces) != _get_group_size_by_name(
+        all_gather.group_name
+    ):
+        return False
+    shard_size = shard_val.shape[0]
+
+    for rank, piece in enumerate(pieces):
+        if piece.target is aten.view.dtype:
+            piece = cast(torch.fx.Node, piece.args[0])
+        piece_val = piece.meta.get("val")
+        if piece_val is None:
+            return False
+        if piece.target is aten.slice.Tensor:
+            start = piece.args[2] if len(piece.args) > 2 else 0
+            step = piece.args[4] if len(piece.args) > 4 else 1
+            if isinstance(start, torch.fx.Node):
+                start = start.meta.get("val")
+            if start is None:
+                start = 0
+            elif isinstance(start, int) and start < 0:
+                start = start + shard_size * len(pieces)
+            if step != 1:
+                return False
+        else:
+            split_node, idx = cast(tuple[torch.fx.Node, int], piece.args)
+            split_val = split_node.meta.get("val")
+            if split_val is None:
+                return False
+            start = sum(t.shape[0] for t in split_val[:idx])
+        if not (
+            guard_or_false(start == rank * shard_size)
+            and guard_or_false(piece_val.shape[0] == shard_size)
+        ):
+            return False
+    return True
 
 
 def find_all_gather_patterns(graph: torch.fx.Graph):
@@ -297,7 +352,10 @@ def find_all_gather_patterns(graph: torch.fx.Graph):
 
     for node in reversed(graph.nodes):
         if ag_match := _match_slice_cat_all_gather(node):
-            if ag_match.ag_node not in visited_ag_nodes:
+            if (
+                ag_match.ag_node not in visited_ag_nodes
+                and _gathers_shards_in_rank_order(ag_match)
+            ):
                 visited_ag_nodes.add(ag_match.ag_node)
                 all_gathers.append(ag_match)
             continue
@@ -323,7 +381,6 @@ def find_all_gather_patterns(graph: torch.fx.Graph):
 
                 if ag_node in visited_ag_nodes:
                     continue
-                visited_ag_nodes.add(ag_node)
 
                 ag_match = _AllGatherMatch(
                     match=match,
@@ -333,6 +390,9 @@ def find_all_gather_patterns(graph: torch.fx.Graph):
                     gather_dim=match.kwargs.get("gather_dim", 0),
                     group_name=match.kwargs["group_name"],
                 )
+                if not _gathers_shards_in_rank_order(ag_match):
+                    continue
+                visited_ag_nodes.add(ag_node)
                 all_gathers.append(ag_match)
 
     return list(reversed(all_gathers))

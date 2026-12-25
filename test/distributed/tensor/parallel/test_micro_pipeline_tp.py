@@ -43,6 +43,7 @@ from torch.testing._internal.common_utils import (  # type: ignore[attr-defined]
     IS_LINUX,
     parametrize,
     run_tests,
+    subtest,
     TEST_WITH_ROCM,
     TEST_WITH_TORCHINDUCTOR,
     TEST_XPU,
@@ -487,6 +488,41 @@ class MicroPipelineTPTest(TestCase):
 
         self.assertIn("fused_all_gather_matmul", str(gm.graph))
         self.assertNotIn("all_gather_into_tensor", str(gm.graph))
+
+    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @parametrize(
+        "pieces,should_fuse",
+        [
+            subtest((lambda A: [A[:64], A[64:]], True), name="slices"),
+            subtest((lambda A: [A[:-64], A[-64:]], True), name="slices_negative_index"),
+            subtest((lambda A: [A[64:], A[:64]], False), name="slices_reversed"),
+            subtest((lambda A: [A[:64], A[:64]], False), name="slices_repeated"),
+            subtest((lambda A: [A[::2], A[1::2]], False), name="slices_strided"),
+            subtest((lambda A: A.split(64), True), name="split"),
+            subtest((lambda A: A.split(64)[::-1], False), name="split_reversed"),
+            subtest((lambda A: A.split(32), False), name="split_wrong_count"),
+        ],
+    )
+    @fresh_cache()
+    def test_fuse_all_gather_matmul_cat_order(self, pieces, should_fuse):
+        # The fused op always places rank i's shard at position i, so any other
+        # choice or order of pieces must not be fused.
+        group = dist.group.WORLD
+
+        def func(A_shard: torch.Tensor, B: torch.Tensor) -> torch.Tensor:
+            A = all_gather_tensor(A_shard, gather_dim=0, group=group)
+            A = torch.cat(pieces(A), dim=1)
+            return A @ B[: A.shape[1]]
+
+        A_shard = torch.rand(64, 2048, device=device_type)
+        B = torch.rand(8192, 16, device=device_type)
+
+        gm = _make_post_grad_fx(func, A_shard, B)
+        with _test_mode():
+            micro_pipeline_tp_pass(gm.graph)
+
+        fused = "fused_all_gather_matmul" in str(gm.graph)
+        self.assertEqual(fused, should_fuse)
 
     @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, "Test requires FP8 support")
