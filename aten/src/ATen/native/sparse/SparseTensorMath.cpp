@@ -720,7 +720,9 @@ Tensor& add_out_dense_sparse_cpu(Tensor& r, const Tensor& dense, const SparseTen
   int64_t sparse_dim = sparse_.sparse_dim();
   Tensor resultBuffer = r;
   if (r.scalar_type() != commonDtype) {
-    resultBuffer = dense.to(commonDtype);
+    // Force a copy: to() returns dense itself when it already has commonDtype,
+    // and the workers below accumulate into resultBuffer in place.
+    resultBuffer = dense.to(commonDtype, /*non_blocking=*/false, /*copy=*/true);
   } else if (!is_same_tensor(r, dense)) {
     resultBuffer.copy_(dense);
   }

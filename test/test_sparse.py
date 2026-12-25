@@ -2500,6 +2500,26 @@ class TestSparse(TestSparseBase):
         test_shape([3, 4], [1, 4], [4, 4, 4], [3, 4, 4])
         test_shape([3, 4, 0], [1, 4], [4, 4, 4, 0], [3, 4, 4, 0])
 
+    @coalescedonoff
+    @dtypes(torch.int32)
+    def test_add_dense_sparse_out_dtype(self, device, dtype, coalesced):
+        # out has a different dtype than the inputs, so the result is computed
+        # in a temporary buffer. That buffer must not alias the dense input.
+        size = [5, 6]
+        for sparse_dims in (1, 2):  # hybrid, non-hybrid
+            # dense is a view with a nonzero storage offset
+            base = make_tensor([3] + size, dtype=dtype, device=device, low=-9, high=9)
+            dense = base[1]
+            sparse, _, _ = self._gen_sparse(sparse_dims, 4, size, dtype, device, coalesced)
+            base_before = base.clone()
+            expected = (dense + self.safeToDense(sparse)).to(torch.int64)
+
+            out = torch.empty(size, dtype=torch.int64, device=device)
+            torch.add(dense, sparse, out=out)
+
+            self.assertEqual(out, expected)
+            self.assertEqual(base, base_before)
+
     @skipIfTorchDynamo("Not a TorchDynamo suitable test")
     @dtypes(torch.double, torch.cdouble)
     @dtypesIfMPS(torch.float32, torch.complex64)
